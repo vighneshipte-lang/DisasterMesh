@@ -1,7 +1,9 @@
-
 import 'dart:convert';
 
 class MeshMessage {
+  // Special destination meaning "everyone nearby".
+  static const String broadcastId = 'ALL';
+
   final String id;
   final String senderId;
   final String senderName;
@@ -21,6 +23,8 @@ class MeshMessage {
     this.type = 'message',
     required this.timestamp,
   });
+
+  bool get isBroadcast => destinationId == broadcastId;
 
   // Convert message into JSON for BLE transmission.
   String toJson() {
@@ -53,6 +57,7 @@ class MeshMessage {
     );
   }
 
+  // Copy of this message with one less hop left.
   MeshMessage forward() {
     return MeshMessage(
       id: id,

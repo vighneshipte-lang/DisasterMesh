@@ -1,10 +1,14 @@
-
 import 'package:flutter/material.dart';
 
-import '../theme/app_theme.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/mesh_message.dart';
+import '../routing/mesh_router.dart';
 import '../services/ble_discovery_service.dart';
 import '../services/ble_gatt_service.dart';
 import '../services/message_storage_service.dart';
+import '../services/profile_service.dart';
+import '../theme/app_theme.dart';
 
 class ChatScreen extends StatefulWidget {
   final String contactName;
@@ -182,9 +186,29 @@ class _ChatScreenState extends State<ChatScreen>
     });
 
     try {
-      await BleDiscoveryService.sendMessage(text);
+      final myId = await ProfileService.getDeviceId();
+      final myName = await ProfileService.getDisplayName() ?? '';
+
+      final destinationId =
+          BleDiscoveryService.remoteIdentity?['deviceId'] ??
+              widget.contactId;
 
       final timestamp = DateTime.now().millisecondsSinceEpoch;
+
+      final meshMessage = MeshMessage(
+        id: const Uuid().v4(),
+        senderId: myId,
+        senderName: myName,
+        destinationId: destinationId,
+        text: text,
+        timestamp: timestamp,
+      );
+
+      // Remember my own message id, so it is ignored
+      // if it ever comes back to this phone.
+      MeshRouter.shared.receive(meshMessage);
+
+      await BleDiscoveryService.sendMeshMessage(meshMessage);
 
       await MessageStorageService.saveMessage(
         conversationId: _conversationId,
