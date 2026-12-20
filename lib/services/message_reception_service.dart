@@ -1,10 +1,12 @@
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../models/mesh_message.dart';
+import '../routing/mesh_router.dart';
 import 'ble_gatt_service.dart';
 import 'message_storage_service.dart';
+import 'profile_service.dart';
 
 class MessageReceptionService {
   static StreamSubscription<Map<String, dynamic>>? _subscription;
@@ -17,6 +19,13 @@ class MessageReceptionService {
 
   // Temporary fallback for the currently active conversation.
   static String? _activePeerId;
+
+  // This phone's own permanent ID (lowercase).
+  static String _myDeviceId = '';
+
+  // Messages that must be passed on to other phones.
+  // The relay service (next step) will send these.
+  static final List<MeshMessage> pendingForward = [];
 
   static bool get isListening => _subscription != null;
 
@@ -69,6 +78,86 @@ class MessageReceptionService {
     );
   }
 
+  // Old behaviour: the incoming text is plain text, not a MeshMessage.
+  static Future<void> _savePlainTextMessage(
+    String senderAddress,
+    String text,
+  ) async {
+    // Resolve the sender's permanent DisasterMesh ID.
+    final senderDeviceId = _peerDeviceIds[senderAddress];
+
+    // Use permanent ID whenever identity is available.
+    final conversationId =
+        senderDeviceId ?? _activePeerId ?? senderAddress;
+
+    final contactName = _contactNames[conversationId] ?? 'Nearby device';
+
+    debugPrint('DisasterMesh: Plain text from $senderAddress');
+    debugPrint('DisasterMesh: Saving under: $conversationId');
+
+    await MessageStorageService.saveMessage(
+      conversationId: conversationId,
+      contactName: contactName,
+      senderId: senderDeviceId ?? senderAddress,
+      senderName: contactName,
+      text: text,
+      timestamp: DateTime.now().millisecondsSinceEpoch,
+      isMe: false,
+    );
+  }
+
+  // New behaviour: the incoming text is a MeshMessage.
+  static Future<void> _handleMeshMessage(MeshMessage message) async {
+    final senderId = message.senderId.toLowerCase();
+
+    // 1. Ignore my own messages that come back to me.
+    if (senderId == _myDeviceId) {
+      debugPrint('DisasterMesh: Ignored my own message ${message.id}');
+      return;
+    }
+
+    // 2. Ignore duplicates and messages with no hops left.
+    if (!MeshRouter.shared.receive(message)) {
+      debugPrint('DisasterMesh: Dropped duplicate/expired ${message.id}');
+      return;
+    }
+
+    // 3. If the message is for me (or for everyone), save it.
+    if (MeshRouter.shared.isMessageForDevice(message, _myDeviceId)) {
+      final contactName = message.senderName.isNotEmpty
+          ? message.senderName
+          : (_contactNames[senderId] ?? 'Nearby device');
+
+      _contactNames[senderId] = contactName;
+
+      // Save under the REAL sender, not the phone that passed it on.
+      await MessageStorageService.saveMessage(
+        conversationId: senderId,
+        contactName: contactName,
+        senderId: senderId,
+        senderName: contactName,
+        text: message.text,
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+        isMe: false,
+      );
+
+      debugPrint('DisasterMesh: Saved message ${message.id} from $senderId');
+    }
+
+    // 4. If it must travel further, put a copy in the forward list.
+    final forwardCopy =
+        MeshRouter.shared.prepareForward(message, _myDeviceId);
+
+    if (forwardCopy != null) {
+      pendingForward.add(forwardCopy);
+
+      debugPrint(
+        'DisasterMesh: Queued ${message.id} to forward '
+        '(hops left: ${forwardCopy.hopLimit})',
+      );
+    }
+  }
+
   static Future<void> start() async {
     if (_subscription != null) {
       debugPrint('DisasterMesh: Reception listener already active');
@@ -76,6 +165,9 @@ class MessageReceptionService {
     }
 
     debugPrint('DisasterMesh: Starting message reception listener');
+
+    // Remember this phone's own ID.
+    _myDeviceId = (await ProfileService.getDeviceId()).toLowerCase();
 
     _subscription = BleGattService.receivedMessageEvents.listen(
       (event) async {
@@ -89,51 +181,28 @@ class MessageReceptionService {
           final senderAddress =
               event['senderAddress']?.toString().toLowerCase() ?? '';
 
-          final message = event['message']?.toString() ?? '';
+          final rawMessage = event['message']?.toString() ?? '';
 
-          if (senderAddress.isEmpty || message.isEmpty) {
+          if (senderAddress.isEmpty || rawMessage.isEmpty) {
             debugPrint('DisasterMesh: Invalid incoming message');
             return;
           }
 
-          // Resolve the sender's permanent DisasterMesh ID.
-          final senderDeviceId = _peerDeviceIds[senderAddress];
+          // Try to read it as a MeshMessage.
+          MeshMessage? meshMessage;
 
-          // Use permanent ID whenever identity is available.
-          final conversationId =
-              senderDeviceId ?? _activePeerId ?? senderAddress;
+          try {
+            meshMessage = MeshMessage.fromJson(rawMessage);
+          } catch (_) {
+            // Not a MeshMessage, so it is old plain text.
+            meshMessage = null;
+          }
 
-          final contactName =
-              _contactNames[conversationId] ?? 'Nearby device';
-
-          debugPrint(
-            'DisasterMesh: Incoming sender: $senderAddress',
-          );
-
-          debugPrint(
-            'DisasterMesh: Resolved device ID: '
-            '${senderDeviceId ?? 'Not registered'}',
-          );
-
-          debugPrint(
-            'DisasterMesh: Saving under: $conversationId',
-          );
-
-          // Save the incoming message first.
-          // Native Android handles message notifications.
-          await MessageStorageService.saveMessage(
-            conversationId: conversationId,
-            contactName: contactName,
-            senderId: senderDeviceId ?? senderAddress,
-            senderName: contactName,
-            text: message,
-            timestamp: DateTime.now().millisecondsSinceEpoch,
-            isMe: false,
-          );
-
-          debugPrint(
-            'DisasterMesh: Incoming message saved successfully',
-          );
+          if (meshMessage == null) {
+            await _savePlainTextMessage(senderAddress, rawMessage);
+          } else {
+            await _handleMeshMessage(meshMessage);
+          }
         } catch (e, stackTrace) {
           debugPrint('DisasterMesh: Message reception error: $e');
           debugPrintStack(stackTrace: stackTrace);
